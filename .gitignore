@@ -153,7 +153,8 @@ dmypy.json
 *.swp
 
 # Local game generation / solving utilities
-base_game.py
-Game_Generation.py
-nash_utils.py
-solver.py
+#base_game.py
+#Game_Generation.py
+#nash_utils.py
+#solver.py
+policy_files

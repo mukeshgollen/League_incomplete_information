@@ -1,8 +1,8 @@
-from Game_Generation import TADGamePrimitives
+from lib.utils.gatech_utils.Game_Generation import TADGamePrimitives
 import networkx as nx
 
-from solver import NashSolver
-from nash_utils import linprog_solve
+from lib.utils.gatech_utils.solver import NashSolver
+from lib.utils.gatech_utils.nash_utils import linprog_solve
 import pickle
 import os
 import numpy as np
@@ -176,12 +176,12 @@ def filter_active_agents(attacker_dict, defender_dict,real_flag_nodes,candidate_
                 used_defenders.add(d_name)
                 break
         if not captured:
-            for f in real_flag_nodes:
-                if sp_cache[a_pos].get(f, float('inf')) <= capture_radius:
-                    flag_reached.add(a_name)
-                    break
-                else:
-                    surviving_att[a_name] = a_pos
+            reached = any(sp_cache[a_pos].get(f, float('inf')) <= capture_radius for f in real_flag_nodes)
+            if reached:
+                flag_reached.add(a_name)
+            else:
+                surviving_att[a_name] = a_pos
+
             for f in candidate_flag_nodes:
                 if sp_cache[a_pos].get(f, float('inf')) <= capture_radius:
                     candidate_flag_reached.add(a_name)
@@ -552,6 +552,7 @@ def strategy(state):
     # NEW Added in the new round : threshold for "few attackers" -> hybrid chase + coverage
     FEW_ATK_RATIO = 0.5
     few_attackers = (num_atk > 0) and (num_atk < FEW_ATK_RATIO * max(1, num_def))
+    #print(few_attackers)
 
     # 1) If enough attackers are detected => full MCTS (your original behavior)
     if num_atk > 0 and not few_attackers:
@@ -582,18 +583,17 @@ def strategy(state):
     available_actions = list(agent_map.graph.neighbors(current_pos))
     sp = mamcts_defender.sp_cache
 
-    # Load-balanced assignment of ALL defenders to flags
-    flag_assignment = assign_defenders_to_flags(defenders, real_flags, sp_cache=sp, load_penalty=3.0)
-    my_flag = flag_assignment.get(agent_ctrl.name, None)
 
     if few_attackers:
         # Hybrid: choose a small chase-team, rest cover flags
         atk_nodes = list(attackers_detected_at_time_t.values())
         chase_team = choose_chase_team(defenders, atk_nodes, sp_cache=sp, chase_count=min(num_def, 2 * num_atk))
+        chase_defenders = {name: defenders[name] for name in chase_team}
+        left_defenders = { name:defenders[name] for name in defenders if name not in chase_team }
+        flag_assignment = assign_defenders_to_flags(left_defenders, real_flags, sp_cache=sp, load_penalty=3.0)
 
         if agent_ctrl.name in chase_team:
             # Chase via shallow MCTS (only detected attackers), but keep everyone else covering
-            chase_defenders = {name: defenders[name] for name in chase_team}
             try:
                 _, def_action, *_ = run_mcts(
                     attacker=attackers_detected_at_time_t,
@@ -609,13 +609,18 @@ def strategy(state):
                 return set()
             except Exception as e:
                 # If chase MCTS fails, still move toward assigned flag
-                state["action"] = step_toward_target(current_pos, my_flag, available_actions, sp)
+                state["action"] = random.choice(available_actions) if available_actions else current_pos
                 return set()
 
         # Not in chase team -> cover assigned flag
+        my_flag = flag_assignment.get(agent_ctrl.name, None)
         state["action"] = step_toward_target(current_pos, my_flag, available_actions, sp)
         return set()
 
+    # 3) If no attackers detected then coverage mode
+    # Load-balanced assignment of ALL defenders to flags
+    flag_assignment = assign_defenders_to_flags(defenders, real_flags, sp_cache=sp, load_penalty=3.0)
+    my_flag = flag_assignment.get(agent_ctrl.name, None)
     if my_flag is None:
         state["action"] = random.choice(available_actions) if available_actions else current_pos
     else:

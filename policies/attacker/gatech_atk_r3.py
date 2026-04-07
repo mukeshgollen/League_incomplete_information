@@ -1,8 +1,8 @@
-from Game_Generation import TADGamePrimitives
+from lib.utils.gatech_utils.Game_Generation import TADGamePrimitives
 import networkx as nx
 
-from solver import NashSolver
-from nash_utils import linprog_solve
+from lib.utils.gatech_utils.solver import NashSolver
+from lib.utils.gatech_utils.nash_utils import linprog_solve
 import pickle
 import os
 import numpy as np
@@ -180,12 +180,12 @@ def filter_active_agents(attacker_dict, defender_dict,real_flag_nodes,candidate_
                 used_defenders.add(d_name)
                 break
         if not captured:
-            for f in real_flag_nodes:
-                if sp_cache[a_pos].get(f, float('inf')) <= capture_radius:
-                    flag_reached.add(a_name)
-                    break
-                else:
-                    surviving_att[a_name] = a_pos
+            reached = any(sp_cache[a_pos].get(f, float('inf')) <= capture_radius for f in real_flag_nodes)
+            if reached:
+                flag_reached.add(a_name)
+            else:
+                surviving_att[a_name] = a_pos
+
             for f in candidate_flag_nodes:
                 if sp_cache[a_pos].get(f, float('inf')) <= capture_radius:
                     candidate_flag_reached.add(a_name)
@@ -225,7 +225,11 @@ def _eval_subtree(args):
     if depth == 0:
         return att_idx, def_idx,running +gamma*leaf_value_estimate((surviving_att,surviving_def),n_nodes,for_attacker)
 
-    atk_names, def_names, att_acts, def_acts = rollout_policy_combined_better((surviving_att, surviving_def), n_nodes,neighbors_cache, sp_cache, real_flags,2, 2, 3)
+    if len(surviving_def) +len(surviving_att) > 8:
+        n_closest_defender = 2
+    else:
+        n_closest_defender = 3
+    atk_names, def_names, att_acts, def_acts = rollout_policy_combined_better((surviving_att, surviving_def), n_nodes,neighbors_cache, sp_cache, real_flags,2, 2, n_closest_defender)
     #print('no of actions at depth d ', depth, 'att_actions',len(att_acts),'def_actions' ,len(def_acts))
 
     q = np.zeros((len(att_acts), len(def_acts)))
@@ -258,7 +262,7 @@ def run_mcts(attacker, defender,mamcts,real_flags,capture_rad,depth=2,for_attack
     else:
         min_actions_d = 1
     atk_names, def_names, att_acts, def_acts = rollout_policy_combined_better((attacker, defender), mamcts.n_nodes,mamcts.neighbors_cache,mamcts.sp_cache,real_flags ,min_actions_a, min_actions_d, 3)
-    #print(len(att_acts),len(def_acts))
+    #print('no of joint actions at the root node ',len(att_acts),len(def_acts))
 
     joint_actions = len(att_acts) * len(def_acts)
     if joint_actions < 300:
@@ -288,13 +292,13 @@ def run_mcts(attacker, defender,mamcts,real_flags,capture_rad,depth=2,for_attack
 
     root.value = game_value
     att_idx = np.random.choice(len(att_policy), p=att_policy)
-    def_idx = np.random.choice(len(def_policy), p=def_policy)
+    #def_idx = np.random.choice(len(def_policy), p=def_policy)
     root.value = game_value
 
     best_att = {name: pos for name, pos in zip(atk_names, att_acts[att_idx])}
-    best_def = {name: pos for name, pos in zip(def_names, def_acts[def_idx])}
+    #best_def = {name: pos for name, pos in zip(def_names, def_acts[def_idx])}
 
-    return best_att,best_def,root,att_policy,def_policy,q_matrix
+    return best_att
 
 
 def extract_attackers_and_defenders(agent_data):
@@ -327,7 +331,7 @@ def get_or_solve_policy(graph, flags,n_defenders,capture_radius):
         return atk_policy, def_policy, value
     else:
         print("Primitive Policy doesn't exist for this graph+flags solving the game")
-        game = TADGamePrimitives(graph=graph, goal_positions=flags,num_attackers = 1, num_defenders=n_defenders,capture_radius=1)
+        game = TADGamePrimitives(graph=graph, goal_positions=flags,num_attackers = 1, num_defenders=n_defenders,capture_radius=2)
         game.generate_compressed_transitions()
         solver = NashSolver(game=game)
         solver.solve(eps=1, n_policy_eval=7, n_workers=6,save_path=None, save_checkpoint=False, verbose=True)
@@ -437,6 +441,7 @@ def strategy(state):
     if team_cache.get('detected_flags')[0]:
         # We’ve already detected some real flags — use them
         real_flags_discovered = team_cache['detected_flags'][0]
+        # print(f"real_flags_discovered{real_flags_discovered} at time {current_time}")
     else:
         # No real detections yet — fall back to candidates
         real_flags_discovered = candidates
@@ -465,7 +470,7 @@ def strategy(state):
     # ===== OUTPUT =====
     try:
         if team_cache.get('att_action') is None or last_time != time:
-            atk_action, *_ = run_mcts(attacker=attackers, defender=defenders, mamcts=mamcts, real_flags=real_flags_discovered, depth=2, capture_rad=capture_radius
+            atk_action = run_mcts(attacker=attackers, defender=defenders, mamcts=mamcts, real_flags=real_flags_discovered, depth=2, capture_rad=capture_radius
                                       , for_attacker=True, n_workers=4)
 
             team_cache['att_action'] = atk_action
@@ -498,3 +503,339 @@ def map_strategy(agent_config):
     for name in agent_config.keys():
         strategies[name] = strategy
     return strategies
+
+
+# def strategy(state):
+#     """
+#     Two-phase attacker strategy (fix: do NOT solve primitives with candidate flags).
+#
+#     Phase EXPLORE:
+#       - No run_mcts() calls.
+#       - Classify candidates into real/fake using egocentric sensing.
+#       - Assign 1 scout to visit unresolved candidates safely (avoid defenders).
+#       - Switch to MCTS when most candidates are confirmed OR timeout.
+#
+#     Phase MCTS:
+#       - Solve/load primitives ONCE using confirmed real flags (fallback to candidates if none).
+#       - Then run run_mcts() each tick (cached in team_cache), using those real flags.
+#     """
+#     global att_policy_1v1, def_policy_1v1, V_1v1, mamcts, last_time, real_flags_discovered
+#
+#     from typing import Dict, List, Tuple, Any, Set
+#     import networkx as nx
+#
+#     # =========================
+#     # CONFIG
+#     # =========================
+#     CONFIRM_FRAC = 0.80
+#     EXPLORE_MAX_T = 30
+#     N_SCOUTS = 2
+#     DANGER_HOPS = 2
+#
+#     # =========================
+#     # Helper: cache init (Cache object, not dict)
+#     # =========================
+#     def _ensure(tc, key, default):
+#         """If key missing in team_cache, set to default; return value."""
+#         v = tc.get(key, None)
+#         if v is None:
+#             tc.set(key, default)
+#             return default
+#         return v
+#
+#     # =========================
+#     # Helpers (inside)
+#     # =========================
+#     def _min_def_dist(node: int, defenders: Dict[str, int], sp_cache: Dict[int, Dict[int, int]]) -> int:
+#         if not defenders:
+#             return 10**9
+#         return min(sp_cache[node].get(dpos, 10**9) for dpos in defenders.values())
+#
+#     def _safe_step_toward_target(curr: int, target: int, defenders: Dict[str, int]) -> int:
+#         if mamcts is None:
+#             return curr
+#         if target is None or curr == target:
+#             return curr
+#         neigh = mamcts.get_neighbors(curr)  # includes stay
+#         if not neigh:
+#             return curr
+#
+#         safe = [n for n in neigh if _min_def_dist(n, defenders, mamcts.sp_cache) > DANGER_HOPS]
+#         cand = safe if safe else neigh
+#
+#         best = curr
+#         best_key = (mamcts.sp_cache[curr].get(target, 10**9),-_min_def_dist(curr, defenders, mamcts.sp_cache),curr)
+#         for n in cand:
+#             key = (
+#                 mamcts.sp_cache[n].get(target, 10**9),
+#                 -_min_def_dist(n, defenders, mamcts.sp_cache),
+#                 n
+#             )
+#             if key < best_key:
+#                 best_key = key
+#                 best = n
+#         return best
+#
+#     def _assign_scout_targets_once_per_tick(
+#         tc,
+#         time: int,
+#         attackers: Dict[str, int],
+#         unresolved: Set[int],
+#         defenders: Dict[str, int],
+#     ):
+#         """Assign distinct unresolved candidate targets to scouts (once per tick)."""
+#         last_tick = tc.get("_scout_assign_tick", -1)
+#         if last_tick == time:
+#             return
+#         tc.set("_scout_assign_tick", time)
+#
+#         atk_names = sorted(list(attackers.keys()))
+#         if not atk_names:
+#             return
+#
+#         scouts = tc.get("scouts", None)
+#         if not scouts:
+#             #scouts = atk_names[:max(1, min(N_SCOUTS, len(atk_names)))]
+#             scouts = atk_names[:max(1,len(atk_names))]
+#             tc.set("scouts", scouts)
+#
+#         scout_targets = tc.get("scout_targets", None)
+#         if not isinstance(scout_targets, dict):
+#             scout_targets = {}
+#         else:
+#             scout_targets = dict(scout_targets)
+#
+#         # Drop resolved targets
+#         for s in list(scout_targets.keys()):
+#             if scout_targets[s] not in unresolved:
+#                 scout_targets.pop(s, None)
+#
+#         used = set(scout_targets.values())
+#         remaining = sorted(list(unresolved - used))
+#         if not remaining:
+#             tc.set("scout_targets", scout_targets)
+#             return
+#
+#         for s in scouts:
+#             if s not in attackers:
+#                 continue
+#             if s in scout_targets:
+#                 continue
+#             if not remaining:
+#                 break
+#
+#             s_pos = attackers[s]
+#
+#             # pick nearest; prefer not immediately blocked
+#             best = None
+#             best_key = (10**9, 1)  # (distance, blocked)
+#             for c in remaining:
+#                 d = mamcts.sp_cache[s_pos].get(c, 10**9)
+#                 nxt = _safe_step_toward_target(s_pos, c, defenders)
+#                 blocked = int(nxt == s_pos and s_pos != c)
+#                 key = (d, blocked)
+#                 if key < best_key:
+#                     best_key = key
+#                     best = c
+#
+#             if best is None:
+#                 continue
+#
+#             scout_targets[s] = best
+#             remaining.remove(best)
+#
+#         tc.set("scout_targets", scout_targets)
+#
+#     # =========================
+#     # AGENT CONTROLLER / STATE
+#     # =========================
+#     agent_ctrl = state["agent_controller"]
+#     current_pos: int = state["curr_pos"]
+#     current_time: int = state["time"]
+#     team: str = agent_ctrl.team
+#     capture_radius: int = int(agent_ctrl.capture_radius)
+#
+#     cache = agent_ctrl.cache
+#     team_cache = agent_ctrl.team_cache
+#     agent_map = agent_ctrl.map
+#
+#     sensors: Dict[str, Tuple[Any, Dict[str, Any]]] = state["sensor"]
+#     global_map_sensor: nx.Graph = sensors["global_map"][1]["graph"]
+#
+#     candidates: List[int] = sensors["candidate_flag"][1]["candidate_flags"] if "candidate_flag" in sensors else []
+#     all_agents: Dict[str, int] = sensors["agent"][1] if "agent" in sensors else {}
+#
+#     visible_nodes: Dict[int, Any] = sensors["egocentric_map"][1]["nodes"] if "egocentric_map" in sensors else {}
+#     detected: List[int] = sensors["egocentric_flag"][1]["detected_flags"] if "egocentric_flag" in sensors else []
+#     count: int = sensors["egocentric_flag"][1]["flag_count"] if "egocentric_flag" in sensors else 0
+#     flags: List[int] = detected
+#
+#     # =========================
+#     # MAP init (your original style)
+#     # =========================
+#     nodes_data: Dict[int, Dict[str, Any]] = {nid: global_map_sensor.nodes[nid] for nid in global_map_sensor.nodes()}
+#     edges_data: Dict[int, Dict[str, Any]] = {}
+#     for idx, (u, v, data) in enumerate(global_map_sensor.edges(data=True)):
+#         edges_data[idx] = {"source": u, "target": v, **data}
+#     agent_map.attach_networkx_graph(nodes_data, edges_data)
+#     agent_map.update_time(current_time)
+#     agent_map.update_agent_position(team, agent_ctrl.name, current_pos, current_time)
+#
+#     # Ensure self present
+#     if agent_ctrl.name not in all_agents:
+#         all_agents[agent_ctrl.name] = current_pos
+#
+#     attackers, defenders = extract_attackers_and_defenders(all_agents)
+#
+#     # =========================
+#     # INIT (time==1): build MCTS infra ONLY
+#     # =========================
+#     if current_time == 1:
+#         mamcts = MultiAgentMCTS(graph=global_map_sensor, candidate_flag_nodes=candidates, k=0.5)
+#         att_policy_1v1 = None
+#         def_policy_1v1 = None
+#         V_1v1 = None
+#
+#         # initialize team-cache keys (Cache object -> use _ensure)
+#         _ensure(team_cache, "phase", "explore")
+#         team_cache.set("primitive_ready", False)
+#         team_cache.set("primitive_sig", None)
+#         team_cache.set("att_action", None)
+#         team_cache.set("_scout_assign_tick", -1)
+#         team_cache.set("scouts", None)
+#         team_cache.set("scout_targets", {})
+#         team_cache.set("real_flags", set())
+#         team_cache.set("fake_flags", set())
+#
+#     # =========================
+#     # Ensure phase keys exist (for later ticks too)
+#     # =========================
+#     phase = _ensure(team_cache, "phase", "explore")
+#     real_set = team_cache.get("real_flags", None)
+#     fake_set = team_cache.get("fake_flags", None)
+#     if not isinstance(real_set, set):
+#         real_set = set(real_set) if real_set is not None else set()
+#     if not isinstance(fake_set, set):
+#         fake_set = set(fake_set) if fake_set is not None else set()
+#
+#     # keep your detected_flags tuple cache (optional)
+#     prev = team_cache.get("detected_flags", None)
+#     if prev is None or count > prev[1]:
+#         team_cache.set("detected_flags", (detected, count))
+#
+#     # =========================
+#     # Update knowledge: real vs fake
+#     # =========================
+#     for f in detected:
+#         real_set.add(f)
+#
+#     # Mark fake: candidate is visible but not detected
+#     if visible_nodes:
+#         vis = set(visible_nodes.keys())
+#         det = set(detected)
+#         for c in candidates:
+#             if c in vis and c not in det:
+#                 fake_set.add(c)
+#
+#     fake_set -= real_set
+#
+#     team_cache.set("real_flags", real_set)
+#     team_cache.set("fake_flags", fake_set)
+#
+#     cand_set = set(candidates)
+#     unresolved = cand_set - real_set - fake_set
+#     confirmed_frac = (len(real_set) + len(fake_set)) / max(1, len(cand_set))
+#
+#     # =========================
+#     # Phase transition explore -> mcts
+#     # =========================
+#     if phase == "explore":
+#         if confirmed_frac >= CONFIRM_FRAC or (not unresolved) or (current_time >= EXPLORE_MAX_T):
+#             phase = "mcts"
+#             team_cache.set("phase", phase)
+#             team_cache.set("att_action", None)   # force fresh MCTS
+#             team_cache.set("scouts", None)
+#             team_cache.set("scout_targets", {})
+#
+#     # =========================
+#     # EXPLORE PHASE (no MCTS)
+#     # =========================
+#     if phase == "explore":
+#         if mamcts is None:
+#             # should not happen, but safe fallback
+#             state["action"] = current_pos
+#             return set(flags)
+#
+#         _assign_scout_targets_once_per_tick(team_cache, current_time, attackers, unresolved, defenders)
+#
+#         scouts = team_cache.get("scouts", None) or []
+#         scout_targets = team_cache.get("scout_targets", None)
+#         if not isinstance(scout_targets, dict):
+#             scout_targets = {}
+#
+#         if agent_ctrl.name in scouts:
+#             tgt = scout_targets.get(agent_ctrl.name, None)
+#             nxt = _safe_step_toward_target(current_pos, tgt, defenders)
+#             state["action"] = nxt
+#         else:
+#             # Non-scouts: stay safe (maximize distance to closest defender)
+#             neigh = mamcts.get_neighbors(current_pos)
+#             if neigh:
+#                 state["action"] = max(neigh, key=lambda n: _min_def_dist(n, defenders, mamcts.sp_cache))
+#             else:
+#                 state["action"] = current_pos
+#
+#         return set(flags)
+#
+#     # =========================
+#     # MCTS PHASE: solve primitives ONCE using confirmed real flags
+#     # =========================
+#     print('real_flgs discovered',(real_set))
+#     real_flags_discovered = list(real_set) or candidates
+#     primitive_sig = tuple(sorted(int(x) for x in real_flags_discovered))
+#
+#     primitive_ready = bool(team_cache.get("primitive_ready", False))
+#     cached_sig = team_cache.get("primitive_sig", None)
+#
+#     if (not primitive_ready) or (cached_sig != primitive_sig):
+#         ap, dp, value = get_or_solve_policy(global_map_sensor, real_flags_discovered, 1, capture_radius)
+#         att_policy_1v1 = ap
+#         def_policy_1v1 = dp
+#         V_1v1 = value
+#         team_cache.set("primitive_ready", True)
+#         team_cache.set("primitive_sig", primitive_sig)
+#
+#         # optional: align mamcts candidate flags with real flags
+#         # if mamcts is not None:
+#         #     mamcts.candidate_flag_nodes = set(real_flags_discovered)
+#
+#         # force refresh of cached MCTS action
+#         team_cache.set("att_action", None)
+#
+#     # =========================
+#     # Run MCTS (cached once per tick)
+#     # =========================
+#     try:
+#         if team_cache.get("att_action", None) is None or last_time != current_time:
+#             atk_action = run_mcts(
+#                 attacker=attackers,
+#                 defender=defenders,
+#                 mamcts=mamcts,
+#                 real_flags=real_flags_discovered,
+#                 depth=2,
+#                 capture_rad=capture_radius,
+#                 for_attacker=True,
+#                 n_workers=4,
+#             )
+#             team_cache.set("att_action", atk_action)
+#             team_cache.set("time", current_time)
+#             last_time = current_time
+#
+#         att_action_dict = team_cache.get("att_action", None) or {}
+#         state["action"] = att_action_dict.get(agent_ctrl.name, current_pos)
+#
+#     except Exception as e:
+#         print(f"MCTS failed: {e}, using current position")
+#         state["action"] = current_pos
+#
+#     return set(flags)
